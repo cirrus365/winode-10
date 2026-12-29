@@ -75,25 +75,48 @@ prepare_volume_rootfs() {
   rm fstab.new
 }
 
-# Install distrobuilder via snap. On a freshly booted system snapd may not
-# have finished seeding yet, which surfaces as "snap not found" - wait for
-# seeding and retry the install a few times before giving up.
+# Install distrobuilder. The distrobuilder snap was removed from the Snap
+# Store (2026), so build the latest release from source. Two gotchas:
+#   - dl.google.com serves 404 for Go toolchain downloads from many datacenter
+#     IPs, but the identical toolchain bits are published through the Go module
+#     proxy as a toolchain module zip.
+#   - The main package uses cgo, so gcc is required; the Makefile's GOFLAGS
+#     stub tags are mandatory for the build to link.
 install_distrobuilder() {
-  # v3.2 is required for Windows 11 24H2 driver injection to work --edge gets us this
-  if [ -f /snap/bin/distrobuilder ]; then
+  if command -v distrobuilder >/dev/null 2>&1; then
     return 0
   fi
-  snap wait system seed.loaded 2>/dev/null || true
-  tries=0
-  until snap install distrobuilder --classic --edge; do
-    tries=$((tries + 1))
-    if [ $tries -ge 18 ]; then
-      echo "Error: snap install distrobuilder failed after 18 attempts"
-      exit 1
-    fi
-    echo "snap install failed (attempt $tries) - retrying in 10s"
-    sleep 10
-  done
+  local DISTROBUILDER_VERSION=3.4.0
+  local GO_VERSION=1.27.5
+
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -yq gcc unzip
+
+  echo "Downloading Go ${GO_VERSION} toolchain via the Go module proxy..."
+  curl -fsSL -o /tmp/go-toolchain.zip \
+    "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go${GO_VERSION}.linux-amd64.zip"
+  rm -rf /usr/local/go-toolchain
+  unzip -q /tmp/go-toolchain.zip -d /usr/local/go-toolchain
+  rm -f /tmp/go-toolchain.zip
+  local GOROOT_DIR="/usr/local/go-toolchain/golang.org/toolchain@v0.0.1-go${GO_VERSION}.linux-amd64"
+
+  echo "Downloading distrobuilder v${DISTROBUILDER_VERSION} source..."
+  curl -fsSL -o /tmp/distrobuilder.tar.gz \
+    "https://github.com/lxc/distrobuilder/releases/download/v${DISTROBUILDER_VERSION}/distrobuilder-${DISTROBUILDER_VERSION}.tar.gz"
+  rm -rf /tmp/distrobuilder-src
+  mkdir -p /tmp/distrobuilder-src
+  tar -C /tmp/distrobuilder-src -xzf /tmp/distrobuilder.tar.gz
+
+  echo "Building distrobuilder v${DISTROBUILDER_VERSION} (this takes a couple of minutes)..."
+  (
+    cd /tmp/distrobuilder-src/distrobuilder-${DISTROBUILDER_VERSION} || exit 1
+    CGO_ENABLED=1 \
+      GOFLAGS="-tags=containers_image_storage_stub,containers_image_docker_daemon_stub,containers_image_openpgp" \
+      PATH="$GOROOT_DIR/bin:$PATH" \
+      go build -o /usr/local/bin/distrobuilder ./distrobuilder
+  ) || { echo "Error: distrobuilder build failed"; exit 1; }
+  rm -rf /tmp/distrobuilder-src /root/.cache/go-build
+  /usr/local/bin/distrobuilder --version
 }
 
 stage1() {
