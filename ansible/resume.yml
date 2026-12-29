@@ -243,6 +243,15 @@
         ansible_password: "{{ root_password }}"
       when: not (use_ssh_keys | bool)
 
+    # The volume may hold an older copy of the script from the interrupted
+    # run - always refresh it so script fixes are picked up on resume.
+    - name: Upload install-windows.sh (refresh)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../install-windows.sh"
+        dest: /root/install-windows.sh
+        mode: "0755"
+      delegate_to: winode-installer
+
     - name: Stage 3 - repack ISO, partition raw disk, write install media
       ansible.builtin.command: bash /root/install-windows.sh ansible-stage3
       args:
