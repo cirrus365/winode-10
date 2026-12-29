@@ -242,11 +242,17 @@
         block_config_id: "{{ block_config_create.json.id }}"
 
     - name: Reboot into the BLOCK config and wait for the volume rootfs
-      ansible.builtin.include_tasks: tasks/reboot_and_wait.yml
+      ansible.builtin.include_tasks: tasks/power_and_wait.yml
       vars:
-        reboot_config_id: "{{ block_config_id }}"
+        power_action: reboot
+        target_config_id: "{{ block_config_id }}"
         marker_test: "test -f /root/.stage1-done"
         marker_retries: 60
+
+    # Disk operations are only reliable while the instance is powered off -
+    # on a running instance deletions can wedge forever with "Linode busy".
+    - name: Power off for disk surgery
+      ansible.builtin.include_tasks: tasks/shutdown_and_wait.yml
 
     - name: List the image disks (root + swap)
       ansible.builtin.uri:
@@ -344,16 +350,11 @@
       retries: 20
       delay: 15
 
-    - name: Mark stage 2 complete on the volume rootfs
-      ansible.builtin.command: >-
-        {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} touch /root/.stage2-done
-      changed_when: true
-      delegate_to: localhost
-
-    - name: Reboot to attach the raw disk and wait for /dev/sdb
-      ansible.builtin.include_tasks: tasks/reboot_and_wait.yml
+    - name: Boot into the BLOCK config with the raw disk attached
+      ansible.builtin.include_tasks: tasks/power_and_wait.yml
       vars:
-        reboot_config_id: "{{ block_config_id }}"
+        power_action: boot
+        target_config_id: "{{ block_config_id }}"
         marker_test: "test -b /dev/sdb"
         marker_retries: 60
 

@@ -1,0 +1,29 @@
+---
+# Shut the Linode down and wait for it to be fully offline.
+# Disk create/delete operations are only reliable while the instance is
+# powered off (running instances can wedge deletions with "Linode busy").
+# Tolerates already-offline instances.
+
+- name: Shut down the Linode
+  ansible.builtin.uri:
+    url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/shutdown"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ linode_api_token }}"
+    status_code: [200, 400, 404]
+  register: shutdown_post
+  until: shutdown_post.status in [200, 400, 404]
+  retries: 10
+  delay: 15
+
+- name: Wait for the Linode to be offline
+  ansible.builtin.uri:
+    url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}"
+    headers:
+      Authorization: "Bearer {{ linode_api_token }}"
+    return_content: true
+    status_code: 200
+  register: offline_poll
+  until: offline_poll.json.status == 'offline'
+  retries: 36
+  delay: 10

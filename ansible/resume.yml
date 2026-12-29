@@ -60,6 +60,7 @@
         instance_id: "{{ instance_lookup.json.data[0].id }}"
         instance_ipv4: "{{ instance_lookup.json.data[0].ipv4[0] }}"
         instance_disk_mb: "{{ instance_lookup.json.data[0].specs.disk }}"
+        instance_status: "{{ instance_lookup.json.data[0].status }}"
 
     - name: Find the BLOCK boot config
       ansible.builtin.uri:
@@ -90,6 +91,7 @@
       retries: 10
       delay: 5
       changed_when: false
+      when: instance_status == 'running'
 
     - name: Verify the ISO made it onto the volume
       ansible.builtin.command: >-
@@ -99,12 +101,25 @@
       retries: 5
       delay: 5
       changed_when: false
+      when: instance_status == 'running'
 
-    - name: Resuming - deleting remaining image disks
+    - name: Note skipped SSH prechecks (instance is powered off)
+      ansible.builtin.debug:
+        msg: >-
+          The Linode is currently powered off - skipping the stage-1 marker
+          and ISO prechecks. If this run fails inside stage 3, verify the ISO
+          is present (winode.yml run that completed stage 1 leaves it at
+          /root/windows-amd64.iso on the volume).
+      when: instance_status != 'running'
+
+    - name: Resuming - powered off for disk surgery
       ansible.builtin.debug:
         msg: >-
           Resuming Linode {{ instance_id }} ({{ instance_ipv4 }}) from disk
           surgery onward. The ISO is already on the volume - no re-upload.
+
+    - name: Power off for disk surgery
+      ansible.builtin.include_tasks: tasks/shutdown_and_wait.yml
 
     - name: List the image disks (root + swap)
       ansible.builtin.uri:
@@ -202,15 +217,11 @@
       retries: 20
       delay: 15
 
-    - name: Mark stage 2 complete on the volume rootfs
-      ansible.builtin.command: >-
-        {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} touch /root/.stage2-done
-      changed_when: true
-
-    - name: Reboot to attach the raw disk and wait for /dev/sdb
-      ansible.builtin.include_tasks: tasks/reboot_and_wait.yml
+    - name: Boot into the BLOCK config with the raw disk attached
+      ansible.builtin.include_tasks: tasks/power_and_wait.yml
       vars:
-        reboot_config_id: "{{ block_config_id }}"
+        power_action: boot
+        target_config_id: "{{ block_config_id }}"
         marker_test: "test -b /dev/sdb"
         marker_retries: 60
 

@@ -81,7 +81,7 @@ localhost ansible_connection=local
 | Upload | `install-windows.sh` + your ISO are copied to `/root` over SSH. | 5-30 min (uplink-bound) |
 | Stage 1 | `ansible-stage1` rsyncs the running rootfs onto the volume and drops a completion marker. | 2-5 min |
 | Boot config | Playbook derives a `BLOCK` boot config from the image profile (grub2, sda=volume), reboots into it, verifies the marker over SSH. | 2-4 min |
-| Disk surgery | Deletes the image root/swap disks, creates a raw `Windows` disk at full plan size, attaches it as sdb, reboots and verifies `/dev/sdb`. | 2-5 min |
+| Disk surgery | Powers the Linode **off** (disk ops are only reliable powered off), deletes the image root/swap disks, creates a raw `Windows` disk at full plan size, attaches it as sdb, boots back into the BLOCK config and confirms `/dev/sdb`. | 3-6 min |
 | Stage 3 | `ansible-stage3` installs wimtools/distrobuilder/WoeUSB, VirtIO-repacks your ISO (already local - no download), partitions the raw disk (8 GB NTFS media partition + empty target), writes the unattend. | 10-20 min |
 | Windows boot | Playbook creates a `direct-disk` boot config and reboots into it. Unattended setup runs (RDP, WinRM and autologon enabled by the unattend). | 10-25 min |
 | Verify | Waits for RDP (3389) then WinRM (5985), pings over WinRM, reports the edition, sets time zone. | 1-2 min |
