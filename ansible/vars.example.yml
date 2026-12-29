@@ -1,0 +1,67 @@
+---
+# Copy this file to vars.yml and fill it in. Keep vars.yml out of git
+# (or encrypt it: ansible-vault encrypt vars.yml).
+
+# Linode API v4 personal access token with write access to
+# Linodes, Volumes, StackScripts and (optionally) Firewalls.
+linode_api_token: "REPLACE_ME"
+
+# Windows Administrator password. Windows enforces complexity:
+# use 12+ chars with upper, lower, digit and a symbol.
+windows_password: "REPLACE_ME_Str0ng!"
+
+# Windows 10 Enterprise LTSC 2021 ISO direct download URL.
+# Evaluation media comes from the Microsoft Evaluation Center (90-day trial);
+# direct links rotate, so grab a fresh one (or self-host your VLSC media and
+# point this at it). File is ~4.6 GB, x64 en-us:
+#   https://www.microsoft.com/en-us/evalcenter/evaluate-windows-10-enterprise
+windows_iso_url: "https://REPLACE_ME/...CLIENT_LTSC_EVAL_x64FRE_en-us.iso"
+
+# Which edition the install-windows.sh script should build (kept as
+# INSTALL_WINDOWS_VERSION for the StackScript UDF).
+install_windows_version: "ltsc21"
+autologin: true
+
+# Linode placement
+linode_label: "winode-ltsc"        # must be unique per account
+stackscript_label: "winode-windows-ltsc"
+region: "us-east"
+linode_type: "g6-standard-2"       # 2 vCPU / 4 GB / 80 GB - minimum sensible for Win10
+install_image: "linode/ubuntu22.04"
+
+# Optional Cloud Firewall, attached to the instance when true.
+# Replace 0.0.0.0/0 with your own IP ranges (e.g. ["203.0.113.10/32"])!
+create_cloud_firewall: false
+firewall_inbound_rules:
+  - label: allow-ssh
+    action: ACCEPT
+    protocol: TCP
+    ports: "22"
+    addresses:
+      ipv4: ["0.0.0.0/0"]
+  - label: allow-rdp
+    action: ACCEPT
+    protocol: TCP
+    ports: "3389"
+    addresses:
+      ipv4: ["0.0.0.0/0"]
+  - label: allow-winrm
+    action: ACCEPT
+    protocol: TCP
+    ports: "5985"
+    addresses:
+      ipv4: ["0.0.0.0/0"]
+
+# Timeouts (seconds). The whole install typically lands within 25-45 minutes.
+rdp_wait_timeout: 5400
+winrm_wait_timeout: 1200
+
+# Optional post-install configuration (WinRM play)
+win_timezone: "Pacific Standard Time"
+
+# Throwaway Linux root password for the installer Linode.
+# Leave empty to have the playbook generate one per run.
+root_password: ""
+
+# Remove the uploaded StackScript after a successful deployment
+delete_stackscript_after: false

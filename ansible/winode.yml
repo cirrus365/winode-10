@@ -1,0 +1,277 @@
+---
+# winode.yml - provision a fully-automated Windows 10 Enterprise LTSC install
+# on Linode by driving the repo's install-windows.sh StackScript with Ansible.
+#
+# Flow:
+#   1. Upload install-windows.sh as a private StackScript
+#   2. Create an Ubuntu 22.04 Linode that runs it at first boot
+#      (stage 1: rsync OS to a temp block volume -> stage 2: carve raw
+#       "Windows" disk -> stage 3: VirtIO-repacked LTSC ISO + unattend ->
+#       kexec cleanup -> unattended Windows install)
+#   3. Wait for the raw disk to appear (stages 1-2 done)
+#   4. Wait for RDP (3389) and WinRM (5985) to answer
+#   5. Verify WinRM, apply light post-config
+#   6. Clean up the temp volume / stale boot configs if the script did not
+#
+# Control node needs: ansible, pywinrm, linode_api4, the collections in
+# requirements.yml. See README.md in this directory.
+
+- name: Provision winode (Windows 10 Enterprise LTSC on Linode)
+  hosts: all
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Load user variables
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars.yml"
+
+    - name: Validate configuration
+      ansible.builtin.assert:
+        that:
+          - linode_api_token | default('') | length > 20
+          - windows_password | default('') | length >= 12
+          - windows_iso_url | default('') | length > 10
+          - linode_type | default('') | length > 0
+        fail_msg: >-
+          ansible/vars.yml is missing or incomplete. Copy vars.example.yml to
+          vars.yml and set linode_api_token, windows_password (12+ chars) and
+          windows_iso_url (fresh Windows 10 Enterprise LTSC ISO URL).
+
+    - name: Generate a throwaway Linux root password
+      ansible.builtin.set_fact:
+        root_password: "{{ lookup('ansible.builtin.password', '/dev/null', chars='ascii_letters,digits', length=24) }}"
+      when: root_password | default('') | length == 0
+
+    - name: Read install-windows.sh
+      ansible.builtin.set_fact:
+        stackscript_body: "{{ lookup('ansible.builtin.file', playbook_dir + '/../install-windows.sh') }}"
+
+    - name: Publish install-windows.sh as a private StackScript
+      linode.cloud.stackscript:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ stackscript_label }}"
+        description: "winode - automated Windows 10 Enterprise LTSC install on Linode"
+        images:
+          - "{{ install_image }}"
+        is_public: false
+        rev_note: "winode ltsc21 support"
+        script: "{{ stackscript_body }}"
+        state: present
+      register: stackscript_result
+
+    - name: Create the Linode (StackScript stage 1 runs at first boot)
+      linode.cloud.instance:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ linode_label }}"
+        region: "{{ region }}"
+        type: "{{ linode_type }}"
+        image: "{{ install_image }}"
+        stackscript_id: "{{ stackscript_result.stackscript.id }}"
+        stackscript_data:
+          TOKEN: "{{ linode_api_token }}"
+          INSTALL_WINDOWS_VERSION: "{{ install_windows_version }}"
+          WINDOWS_PASSWORD: "{{ windows_password }}"
+          AUTOLOGIN: "{{ autologin | string | lower }}"
+          W10_ISO_URL: "{{ windows_iso_url }}"
+          W11_ISO_URL: "NOURL"
+        root_pass: "{{ root_password }}"
+        tags:
+          - winode
+          - windows
+        booted: true
+        wait: true
+        wait_timeout: 900
+        state: present
+      register: instance_result
+
+    - name: Record instance id and public IPv4
+      ansible.builtin.set_fact:
+        instance_id: "{{ instance_result.instance.id }}"
+        instance_ipv4: "{{ instance_result.instance.ipv4[0] }}"
+
+    - name: Attach optional Cloud Firewall
+      linode.cloud.firewall:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ linode_label }}-fw"
+        devices:
+          - id: "{{ instance_id }}"
+            type: linode
+        rules:
+          inbound_policy: DROP
+          outbound_policy: ACCEPT
+          inbound: "{{ firewall_inbound_rules }}"
+        state: present
+      when: create_cloud_firewall | default(false) | bool
+
+    - name: Install in progress (stages 1-2) - waiting for the raw Windows disk
+      ansible.builtin.debug:
+        msg: >-
+          Linode {{ instance_id }} ({{ instance_ipv4 }}) is provisioning.
+          Stages 1-2 (OS rsync to volume, raw disk carve) take ~5-10 minutes.
+
+    - name: Wait until the raw "Windows" disk exists (stages 1-2 complete)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: disks_poll
+      until: disks_poll.json.data | selectattr('label', 'equalto', 'Windows') | list | length > 0
+      retries: 90
+      delay: 20
+      changed_when: false
+
+    - name: Install in progress (stage 3 + unattended Windows setup)
+      ansible.builtin.debug:
+        msg: >-
+          Raw disk ready. Stage 3 (ISO download, VirtIO repack, WoeUSB, kexec)
+          plus unattended Windows setup now runs unattended - usually 15-35
+          more minutes. Watch it live via LISH/GLISH in Cloud Manager.
+
+    - name: Wait for RDP (Windows install finished)
+      ansible.builtin.wait_for:
+        host: "{{ instance_ipv4 }}"
+        port: 3389
+        delay: 60
+        sleep: 30
+        timeout: "{{ rdp_wait_timeout | default(5400) }}"
+
+    - name: Wait for WinRM listener
+      ansible.builtin.wait_for:
+        host: "{{ instance_ipv4 }}"
+        port: 5985
+        sleep: 15
+        timeout: "{{ winrm_wait_timeout | default(1200) }}"
+
+    - name: Add winode to the in-memory inventory for WinRM
+      ansible.builtin.add_host:
+        name: winode
+        groups: winode
+        ansible_host: "{{ instance_ipv4 }}"
+        ansible_user: Administrator
+        ansible_password: "{{ windows_password }}"
+        ansible_connection: winrm
+        ansible_port: 5985
+        ansible_winrm_transport: basic
+        ansible_winrm_server_cert_validation: ignore
+
+- name: Verify and lightly configure Windows
+  hosts: winode
+  gather_facts: false
+
+  tasks:
+    - name: WinRM connectivity check
+      ansible.windows.win_ping:
+
+    - name: Report installed edition
+      ansible.windows.win_shell: >-
+        (Get-CimInstance Win32_OperatingSystem).Caption + ' build ' +
+        (Get-CimInstance Win32_OperatingSystem).BuildNumber
+      register: os_info
+      changed_when: false
+
+    - name: Show edition
+      ansible.builtin.debug:
+        var: os_info.stdout_lines
+
+    - name: Set time zone
+      ansible.windows.win_timezone:
+        timezone: "{{ win_timezone }}"
+      when: win_timezone | default('') | length > 0
+
+    # Add your own post-install tasks below. Examples:
+    # - name: Rename the computer
+    #   ansible.windows.win_hostname:
+    #     name: winode-01
+    #   register: rename
+    # - name: Reboot to apply rename
+    #   ansible.windows.win_reboot:
+    #   when: rename.reboot_required
+    # - name: Disable autologon after provisioning
+    #   ansible.windows.win_regedit:
+    #     path: HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon
+    #     name: AutoAdminLogon
+    #     data: 0
+    #     type: string
+
+- name: Post-install cleanup
+  hosts: all
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Find leftover temp block volumes on this Linode
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+          X-Filter: '{"linode_id": {{ instance_id }}}'
+        return_content: true
+        status_code: 200
+      register: volumes_result
+
+    - name: Select the temp volume (normally already deleted by the StackScript)
+      ansible.builtin.set_fact:
+        leftover_volumes: >-
+          {{ volumes_result.json.data
+             | selectattr('label', 'equalto', 'temp-' ~ instance_id)
+             | list }}
+
+    - name: Detach leftover temp volume
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes/{{ item.id }}/detach"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 404]
+      loop: "{{ leftover_volumes }}"
+      ignore_errors: true
+
+    - name: Delete leftover temp volume
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ leftover_volumes }}"
+      register: volume_delete
+      until: volume_delete.status in [200, 204, 404]
+      retries: 6
+      delay: 10
+
+    - name: List boot configs
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: configs_result
+
+    - name: Delete leftover non-Windows boot configs (Ubuntu/BLOCK)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ configs_result.json.data | rejectattr('label', 'equalto', 'Windows') | list }}"
+
+    - name: Remove the StackScript
+      linode.cloud.stackscript:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ stackscript_label }}"
+        state: absent
+      when: delete_stackscript_after | default(false) | bool
+
+    - name: Winode ready
+      ansible.builtin.debug:
+        msg:
+          - "Windows 10 Enterprise LTSC winode is up."
+          - "RDP   : {{ instance_ipv4 }}:3389  (Administrator)"
+          - "WinRM : {{ instance_ipv4 }}:5985  (basic auth - for Ansible)"
+          - "Linode: {{ instance_id }}"
+          - "Next step: activate Windows with your license key."

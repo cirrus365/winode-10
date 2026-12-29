@@ -29,6 +29,10 @@ By default installations are started without a product key and will default to e
 1.  Copy/paste or otherwise insert install-windows.sh into a new StackScript that you create with an Ubuntu 22.04 image target.  
 2.  Create a new Linode using this Stackscript. If using Cloud Manager, fill in the UDF variables including a valid Linode API token.  If using the API to create your instance insert UDF variables with your API call. Total install time varies, but is typically 15-30 minutes.  Your winode will reboot several times as part of the install process.  If installing Windows 11 you must provide your own valid ISO download URL.  You may get a new URL by going to (https://www.microsoft.com/en-us/software-download/windows11).  Note that URLs are valid for 24 hours and then must be updated again.  Alternatively you may download your own copy and self-host it for future installs should you have a right to do so.
 
+# Ansible
+
+Prefer automation?  The [ansible/](ansible/README.md) playbook wraps this whole flow: it publishes install-windows.sh as a private StackScript, creates the Linode with the UDF variables filled in, waits for the unattended install to finish, verifies the box over WinRM, and cleans up the temporary volume/configs.  Set INSTALL_WINDOWS_VERSION=ltsc21 for a Windows 10 Enterprise LTSC 2021 install (bring your own LTSC ISO URL).
+
 # Instance Requirements
 - Windows Server instances will run on a Nanode with 1GB of RAM (512MB is Microsoft minimum), but performance is very poor.
 - Windows 11 officially requires at least 4GB of RAM.

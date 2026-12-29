@@ -10,9 +10,10 @@
 #
 #<UDF name="TOKEN" Label="Linode API Token" />
 #<UDF name="WINDOWS_PASSWORD" Label="Administrator Password for Windows" example="Password" />
-#<UDF name="INSTALL_WINDOWS_VERSION" Label="Windows Version" oneOf="w11,2k22" default="2k22"/>
+#<UDF name="INSTALL_WINDOWS_VERSION" Label="Windows Version" oneOf="w11,2k22,ltsc21" default="2k22"/>
 #<UDF name="AUTOLOGIN" Label="Auto Login to Windows" oneOf="true,false" default="true"/>
 #<UDF name="W11_ISO_URL" Label="Windows 11 ISO URL (Not Required For Windows Server) - Get Fresh URL From https://www.microsoft.com/en-us/software-download/windows11" default="NOURL"/>
+#<UDF name="W10_ISO_URL" Label="Windows 10 Enterprise LTSC ISO URL (Required for ltsc21) - Microsoft Evaluation Center or self-hosted media" default="NOURL"/>
 
 # Replaced with values from StackScript UDF
 #TOKEN=
@@ -20,6 +21,7 @@
 #INSTALL_WINDOWS_VERSION=
 #AUTOLOGIN=
 #W11_ISO_URL=
+#W10_ISO_URL=
 W2K22_ISO_URL='https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&culture=en-us&country=US'
 
 # STAGE changes dynamically as install progresses
@@ -31,6 +33,7 @@ if [ $STAGE == 1 ]; then
   sed -i "s/^#INSTALL_WINDOWS_VERSION=/INSTALL_WINDOWS_VERSION=$INSTALL_WINDOWS_VERSION/" /root/StackScript
   sed -i "s/^#AUTOLOGIN=/AUTOLOGIN=$AUTOLOGIN/" /root/StackScript
   sed -i "s/^#W11_ISO_URL=/W11_ISO_URL=\"$(echo $W11_ISO_URL | sed -e 's/\\/\\\\/g; s/\//\\\//g; s/&/\\\&/g')\"/" /root/StackScript
+  sed -i "s/^#W10_ISO_URL=/W10_ISO_URL=\"$(echo $W10_ISO_URL | sed -e 's/\\/\\\\/g; s/\//\\\//g; s/&/\\\&/g')\"/" /root/StackScript
 fi
 
 stage1() {
@@ -341,6 +344,13 @@ stage3() {
     if [ $INSTALL_WINDOWS_VERSION == "w11" ]; then
       wget -q -O windows-amd64.iso $W11_ISO_URL
     fi
+    if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+      if [ "$W10_ISO_URL" == "NOURL" ] || [ -z "$W10_ISO_URL" ]; then
+        echo "Error: W10_ISO_URL is not set. Provide a fresh Windows 10 Enterprise LTSC ISO URL."
+        exit 1
+      fi
+      wget -q -O windows-amd64.iso $W10_ISO_URL
+    fi
   fi
   if ! [ -f windows-amd64.iso ]; then
     echo "Error: No valid ISO found."
@@ -348,7 +358,12 @@ stage3() {
   fi
 
   if ! [ -f windows_virtio.iso ]; then
-    distrobuilder repack-windows windows-amd64.iso windows_virtio.iso --windows-version=$INSTALL_WINDOWS_VERSION
+    # Map INSTALL_WINDOWS_VERSION to distrobuilder's --windows-version values
+    DISTROBUILDER_VERSION=$INSTALL_WINDOWS_VERSION
+    if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+      DISTROBUILDER_VERSION=w10
+    fi
+    distrobuilder repack-windows windows-amd64.iso windows_virtio.iso --windows-version=$DISTROBUILDER_VERSION
   fi
   if ! [ -f windows_virtio.iso ]; then
     echo "Error: No valid VirtIO ISO found."
@@ -386,6 +401,17 @@ stage3() {
   # Copy autounattend.xml to the installation media partition
   echo "Copying autounattend.xml to installation media..."
   mount /dev/sdb1 /mnt
+
+  # The install.wim edition name varies between LTSC evaluation and volume-license
+  # media. Autodetect it and patch the unattend so setup picks the right image.
+  if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+    WIM_NAME=$(wimlib-imagex info /mnt/sources/install.wim 2>/dev/null | grep -m1 '^Name[:=]' | sed 's/^Name[:=][[:space:]]*//')
+    if [ -n "$WIM_NAME" ]; then
+      echo "Detected install.wim edition: $WIM_NAME"
+      sed -i "s|Windows 10 Enterprise LTSC 2021|$WIM_NAME|" /root/autounattend.xml
+    fi
+  fi
+
   cp /root/autounattend.xml /mnt/
   umount /mnt
 
@@ -710,6 +736,8 @@ INITEOF
 
 
 createunattend() {
+  # XML-escape the password so special characters do not break the answer file
+  XML_PASSWORD=$(printf '%s' "$WINDOWS_PASSWORD" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
   if [ $INSTALL_WINDOWS_VERSION == "2k22" ]; then
 cat > /root/autounattend.xml<<EOF
 <?xml version="1.0" encoding="utf-8"?>
@@ -831,6 +859,155 @@ cat > /root/autounattend.xml<<EOF
         </component>
     </settings>
     <cpi:offlineImage cpi:source="wim:c:/wims/install.wim#Windows Server 2022 SERVERDATACENTER" xmlns:cpi="urn:schemas-microsoft-com:cpi" />
+</unattend>
+EOF
+  fi
+  if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+cat > /root/autounattend.xml<<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Windows 10 Enterprise LTSC unattend - enables RDP, WinRM (for Ansible) and autologon -->
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+    <settings pass="windowsPE">
+        <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <SetupUILanguage>
+                <UILanguage>en-US</UILanguage>
+            </SetupUILanguage>
+            <InputLocale>en-US</InputLocale>
+            <SystemLocale>en-US</SystemLocale>
+            <UILanguage>en-US</UILanguage>
+            <UserLocale>en-US</UserLocale>
+        </component>
+        <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <DiskConfiguration>
+                <Disk wcm:action="add">
+                    <ModifyPartitions>
+                        <ModifyPartition wcm:action="add">
+                            <Order>1</Order>
+                            <PartitionID>2</PartitionID>
+                            <Format>NTFS</Format>
+                            <Label>System</Label>
+                        </ModifyPartition>
+                    </ModifyPartitions>
+                    <DiskID>0</DiskID>
+                    <WillWipeDisk>false</WillWipeDisk>
+                </Disk>
+            </DiskConfiguration>
+            <UserData>
+                <AcceptEula>true</AcceptEula>
+                <ProductKey>
+                    <Key></Key>
+                </ProductKey>
+            </UserData>
+            <ImageInstall>
+                <OSImage>
+                    <InstallFrom>
+                        <MetaData wcm:action="add">
+                            <Key>/IMAGE/NAME</Key>
+                            <Value>Windows 10 Enterprise LTSC 2021</Value>
+                        </MetaData>
+                    </InstallFrom>
+                    <InstallTo>
+                        <DiskID>0</DiskID>
+                        <PartitionID>2</PartitionID>
+                    </InstallTo>
+                    <WillShowUI>OnError</WillShowUI>
+                </OSImage>
+            </ImageInstall>
+        </component>
+    </settings>
+    <settings pass="specialize">
+        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <TimeZone>Pacific Standard Time</TimeZone>
+        </component>
+        <component name="Microsoft-Windows-TerminalServices-LocalSessionManager" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <fDenyTSConnections>false</fDenyTSConnections>
+        </component>
+        <component name="Networking-MPSSVC-Svc" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <FirewallGroups>
+                <FirewallGroup wcm:action="add" wcm:keyValue="RemoteDesktop">
+                    <Active>true</Active>
+                    <Group>Remote Desktop</Group>
+                    <Profile>all</Profile>
+                </FirewallGroup>
+            </FirewallGroups>
+        </component>
+        <component name="Microsoft-Windows-TerminalServices-RDP-WinStationExtensions" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <SecurityLayer>2</SecurityLayer>
+            <UserAuthentication>1</UserAuthentication>
+        </component>
+        <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+           <RunSynchronous>
+             <RunSynchronousCommand wcm:action="add">
+               <Order>1</Order>
+               <Path>cmd /c winrm quickconfig -q</Path>
+               <Description>WinRM 1</Description>
+             </RunSynchronousCommand>
+             <RunSynchronousCommand wcm:action="add">
+               <Order>2</Order>
+               <Path>cmd /c winrm set winrm/config/service @{Basic=&quot;true&quot;}</Path>
+               <Description>WinRM 2</Description>
+             </RunSynchronousCommand>
+             <RunSynchronousCommand wcm:action="add">
+               <Order>3</Order>
+               <Path>cmd /c winrm set winrm/config/service @{AllowUnencrypted=&quot;true&quot;}</Path>
+               <Description>WinRM 3</Description>
+             </RunSynchronousCommand>
+             <RunSynchronousCommand wcm:action="add">
+               <Order>4</Order>
+               <Path>cmd /c netsh advfirewall firewall add rule name=&quot;WinRM-HTTP-In-TCP&quot; dir=in action=allow protocol=TCP localport=5985</Path>
+               <Description>WinRM 4</Description>
+             </RunSynchronousCommand>
+           </RunSynchronous>
+         </component>
+    </settings>
+    <settings pass="oobeSystem">
+        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <InputLocale>en-US</InputLocale>
+            <SystemLocale>en-US</SystemLocale>
+            <UILanguage>en-US</UILanguage>
+            <UILanguageFallback>en-US</UILanguageFallback>
+            <UserLocale>en-US</UserLocale>
+        </component>
+        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <AutoLogon>
+                <Password>
+                    <Value>$XML_PASSWORD</Value>
+                    <PlainText>true</PlainText>
+                </Password>
+                <LogonCount>3</LogonCount>
+                <Username>Administrator</Username>
+                <Enabled>$AUTOLOGIN</Enabled>
+            </AutoLogon>
+            <UserAccounts>
+                <AdministratorPassword>
+                    <Value>$XML_PASSWORD</Value>
+                    <PlainText>true</PlainText>
+                </AdministratorPassword>
+            </UserAccounts>
+            <OOBE>
+                <HideEULAPage>true</HideEULAPage>
+                <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+                <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+                <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+                <NetworkLocation>Work</NetworkLocation>
+                <ProtectYourPC>1</ProtectYourPC>
+                <SkipUserOOBE>true</SkipUserOOBE>
+                <SkipMachineOOBE>true</SkipMachineOOBE>
+            </OOBE>
+            <FirstLogonCommands>
+                <SynchronousCommand wcm:action="add">
+                    <Order>1</Order>
+                    <Description>Ensure WinRM is up for Ansible</Description>
+                    <CommandLine>cmd /c winrm quickconfig -q</CommandLine>
+                </SynchronousCommand>
+                <SynchronousCommand wcm:action="add">
+                    <Order>2</Order>
+                    <Description>Open WinRM firewall port</Description>
+                    <CommandLine>cmd /c netsh advfirewall firewall add rule name=&quot;WinRM-HTTP-In-TCP&quot; dir=in action=allow protocol=TCP localport=5985</CommandLine>
+                </SynchronousCommand>
+            </FirstLogonCommands>
+        </component>
+    </settings>
 </unattend>
 EOF
   fi
@@ -997,6 +1174,10 @@ fi
 
 if [ $INSTALL_WINDOWS_VERSION == "w11" ]; then
   echo "Installing Windows 11"
+fi
+
+if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+  echo "Installing Windows 10 Enterprise LTSC"
 fi
 
 if [ $STAGE == 1 ]; then

@@ -1,0 +1,4 @@
+---
+collections:
+  - name: linode.cloud
+  - name: ansible.windows
