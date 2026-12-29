@@ -1,0 +1,432 @@
+---
+# resume.yml - continue an INTERRUPTED winode.yml run instead of starting over.
+#
+# Use this when a winode.yml run failed after "Stage 1" completed (the playbook
+# will have said so). It finds the existing winode Linode by label, verifies it
+# is booted from the install volume (stage-1 marker present), and continues
+# from the disk surgery onward: delete image disks -> raw Windows disk ->
+# stage 3 -> Windows boot config -> unattended install -> verify -> cleanup.
+#
+# The ISO upload is NOT repeated - stage 1 already copied it onto the volume.
+#
+#   ansible-playbook resume.yml
+#
+# If instead you want a clean slate: ansible-playbook teardown.yml && \
+#   ansible-playbook -i inventory.ini winode.yml
+
+- name: Resume winode install (disk surgery onward)
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    ssh_base_opts: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15"
+
+  tasks:
+    - name: Load user variables
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars.yml"
+
+    - name: Validate configuration
+      ansible.builtin.assert:
+        that:
+          - linode_api_token | default('') | length > 20
+        fail_msg: "ansible/vars.yml is missing or has no linode_api_token."
+
+    - name: Build installer SSH auth facts
+      ansible.builtin.include_tasks: tasks/installer_auth.yml
+
+    - name: Find the existing winode Linode by label
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+          X-Filter: '{"label": "{{ linode_label }}"}'
+        return_content: true
+        status_code: 200
+      register: instance_lookup
+
+    - name: Assert the winode Linode exists
+      ansible.builtin.assert:
+        that:
+          - instance_lookup.json.data | length == 1
+        fail_msg: >-
+          No Linode named '{{ linode_label }}' found - there is nothing to
+          resume. Run the full playbook instead:
+          ansible-playbook -i inventory.ini winode.yml
+
+    - name: Record instance facts
+      ansible.builtin.set_fact:
+        instance_id: "{{ instance_lookup.json.data[0].id }}"
+        instance_ipv4: "{{ instance_lookup.json.data[0].ipv4[0] }}"
+        instance_disk_mb: "{{ instance_lookup.json.data[0].specs.disk }}"
+
+    - name: Find the BLOCK boot config
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: configs_lookup
+
+    - name: Assert the BLOCK config exists (stage 1 + config creation done)
+      ansible.builtin.assert:
+        that:
+          - configs_lookup.json.data | selectattr('label', 'equalto', 'BLOCK') | list | length == 1
+        fail_msg: >-
+          No BLOCK boot config found - the interrupted run did not get past
+          stage 1. Run the full playbook instead (after teardown.yml).
+
+    - name: Record BLOCK config id
+      ansible.builtin.set_fact:
+        block_config_id: "{{ configs_lookup.json.data | selectattr('label', 'equalto', 'BLOCK') | map(attribute='id') | first }}"
+
+    - name: Verify the Linode is booted from the install volume (stage-1 marker)
+      ansible.builtin.command: >-
+        {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} test -f /root/.stage1-done
+      register: stage1_marker
+      until: stage1_marker.rc == 0
+      retries: 10
+      delay: 5
+      changed_when: false
+
+    - name: Verify the ISO made it onto the volume
+      ansible.builtin.command: >-
+        {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} test -f /root/windows-amd64.iso
+      register: iso_check
+      until: iso_check.rc == 0
+      retries: 5
+      delay: 5
+      changed_when: false
+
+    - name: Resuming - deleting remaining image disks
+      ansible.builtin.debug:
+        msg: >-
+          Resuming Linode {{ instance_id }} ({{ instance_ipv4 }}) from disk
+          surgery onward. The ISO is already on the volume - no re-upload.
+
+    - name: List the image disks (root + swap)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: disks_before_delete
+
+    - name: Delete the image disks (root + swap, one at a time - API allows one disk mutation at a time)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ disks_before_delete.json.data | default([]) }}"
+      register: disk_delete
+      until: disk_delete.status in [200, 204, 404]
+      retries: 30
+      delay: 20
+
+    - name: Wait for the image disks to be gone
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: disks_poll
+      until: disks_poll.json.data | length == 0
+      retries: 60
+      delay: 10
+
+    - name: Create the raw Windows disk (full plan disk size)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks"
+        method: POST
+        body_format: json
+        body:
+          label: Windows
+          filesystem: raw
+          size: "{{ instance_disk_mb }}"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: raw_disk_create
+      until: raw_disk_create.status == 200
+      retries: 20
+      delay: 15
+
+    - name: Wait for the raw disk to be ready
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks/{{ raw_disk_create.json.id }}"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: raw_disk_poll
+      until: raw_disk_poll.json.status == 'ready'
+      retries: 60
+      delay: 10
+
+    - name: Record raw disk id
+      ansible.builtin.set_fact:
+        raw_disk_id: "{{ raw_disk_create.json.id }}"
+
+    - name: Fetch the BLOCK config
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs/{{ block_config_id }}"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: block_config_fetched
+
+    - name: Update BLOCK config to attach the raw disk as sdb
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs/{{ block_config_id }}"
+        method: PUT
+        body_format: json
+        body: >-
+          {{ block_config_fetched.json
+             | dict2items | rejectattr('key', 'in', ['id', 'created', 'updated']) | items2dict
+             | combine({'devices': block_config_fetched.json.devices | combine({
+                 'sdb': {'disk_id': raw_disk_id, 'volume_id': none}})}) }}
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: block_config_update
+      until: block_config_update.status == 200
+      retries: 20
+      delay: 15
+
+    - name: Mark stage 2 complete on the volume rootfs
+      ansible.builtin.command: >-
+        {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} touch /root/.stage2-done
+      changed_when: true
+
+    - name: Reboot to attach the raw disk and wait for /dev/sdb
+      ansible.builtin.include_tasks: tasks/reboot_and_wait.yml
+      vars:
+        reboot_config_id: "{{ block_config_id }}"
+        marker_test: "test -b /dev/sdb"
+        marker_retries: 60
+
+    - name: Add installer host to the in-memory inventory (key auth)
+      ansible.builtin.add_host:
+        name: winode-installer
+        ansible_host: "{{ instance_ipv4 }}"
+        ansible_user: root
+        ansible_ssh_common_args: "{{ ssh_base_opts }}"
+        ansible_ssh_private_key_file: "{{ ssh_private_key_file if (ssh_private_key_file | length > 0) else omit }}"
+      when: use_ssh_keys | bool
+
+    - name: Add installer host to the in-memory inventory (password auth)
+      ansible.builtin.add_host:
+        name: winode-installer
+        ansible_host: "{{ instance_ipv4 }}"
+        ansible_user: root
+        ansible_ssh_common_args: "{{ ssh_base_opts }}"
+        ansible_password: "{{ root_password }}"
+      when: not (use_ssh_keys | bool)
+
+    - name: Stage 3 - repack ISO, partition raw disk, write install media
+      ansible.builtin.command: bash /root/install-windows.sh ansible-stage3
+      args:
+        chdir: /root
+      environment:
+        INSTALL_WINDOWS_VERSION: "{{ install_windows_version }}"
+        WINDOWS_PASSWORD: "{{ windows_password }}"
+        AUTOLOGIN: "{{ autologin | string | lower }}"
+        W10_ISO_URL: "{{ windows_iso_url | default('NOURL') }}"
+      async: 5400
+      poll: 0
+      register: stage3_job
+      delegate_to: winode-installer
+
+    - name: Wait for stage 3 to finish
+      ansible.builtin.async_status:
+        jid: "{{ stage3_job.ansible_job_id }}"
+      register: stage3_result
+      until: stage3_result.finished
+      retries: 400
+      delay: 15
+      delegate_to: winode-installer
+
+    - name: Derive the Windows boot config (direct-disk, sda=raw)
+      ansible.builtin.set_fact:
+        windows_config_body: >-
+          {{ block_config_fetched.json
+             | dict2items | rejectattr('key', 'in', ['id', 'created', 'updated']) | items2dict
+             | combine({'label': 'Windows',
+                        'kernel': 'linode/direct-disk',
+                        'root_device': '/dev/sda',
+                        'devices': block_config_fetched.json.devices | combine({
+                            'sda': {'disk_id': raw_disk_id, 'volume_id': none},
+                            'sdb': none, 'sdc': none, 'sdd': none})}) }}
+
+    - name: Create the Windows boot config
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs"
+        method: POST
+        body_format: json
+        body: "{{ windows_config_body }}"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: windows_config_create
+      until: windows_config_create.status == 200
+      retries: 20
+      delay: 15
+
+    - name: Record Windows config id
+      ansible.builtin.set_fact:
+        windows_config_id: "{{ windows_config_create.json.id }}"
+
+    - name: Reboot into the Windows installer (unattended setup starts now)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/reboot"
+        method: POST
+        body_format: json
+        body:
+          config_id: "{{ windows_config_id | int }}"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: 200
+      register: windows_reboot
+      until: windows_reboot.status == 200
+      retries: 10
+      delay: 15
+
+    - name: Unattended Windows setup in progress
+      ansible.builtin.debug:
+        msg: >-
+          Installer is running (watch via LISH/GLISH in Cloud Manager if
+          curious). Windows setup plus first boot usually needs 10-25 more
+          minutes before RDP answers.
+
+    - name: Wait for RDP (Windows install finished)
+      ansible.builtin.wait_for:
+        host: "{{ instance_ipv4 }}"
+        port: 3389
+        delay: 120
+        sleep: 30
+        timeout: "{{ rdp_wait_timeout | default(5400) }}"
+
+    - name: Wait for WinRM listener
+      ansible.builtin.wait_for:
+        host: "{{ instance_ipv4 }}"
+        port: 5985
+        sleep: 15
+        timeout: "{{ winrm_wait_timeout | default(1200) }}"
+
+    - name: Add winode to the in-memory inventory for WinRM
+      ansible.builtin.add_host:
+        name: winode
+        groups: winode
+        ansible_host: "{{ instance_ipv4 }}"
+        ansible_user: Administrator
+        ansible_password: "{{ windows_password }}"
+        ansible_connection: winrm
+        ansible_port: 5985
+        ansible_winrm_transport: basic
+        ansible_winrm_server_cert_validation: ignore
+
+- name: Verify and lightly configure Windows
+  hosts: winode
+  gather_facts: false
+
+  tasks:
+    - name: WinRM connectivity check
+      ansible.windows.win_ping:
+
+    - name: Report installed edition
+      ansible.windows.win_shell: >-
+        (Get-CimInstance Win32_OperatingSystem).Caption + ' build ' +
+        (Get-CimInstance Win32_OperatingSystem).BuildNumber
+      register: os_info
+      changed_when: false
+
+    - name: Show edition
+      ansible.builtin.debug:
+        var: os_info.stdout_lines
+
+    - name: Set time zone
+      ansible.windows.win_timezone:
+        timezone: "{{ win_timezone }}"
+      when: win_timezone | default('') | length > 0
+
+- name: Post-install cleanup
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Find leftover temp block volumes on this Linode
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+          X-Filter: '{"linode_id": {{ instance_id }}}'
+        return_content: true
+        status_code: 200
+      register: volumes_result
+
+    - name: Select the temp volume
+      ansible.builtin.set_fact:
+        leftover_volumes: >-
+          {{ volumes_result.json.data
+             | selectattr('label', 'equalto', 'temp-' ~ instance_id)
+             | list }}
+
+    - name: Detach leftover temp volume
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes/{{ item.id }}/detach"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 404]
+      loop: "{{ leftover_volumes }}"
+      ignore_errors: true
+
+    - name: Delete leftover temp volume
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ leftover_volumes }}"
+      register: volume_delete
+      until: volume_delete.status in [200, 204, 404]
+      retries: 6
+      delay: 10
+
+    - name: List boot configs
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        return_content: true
+        status_code: 200
+      register: configs_result
+
+    - name: Delete leftover non-Windows boot configs (Ubuntu/BLOCK)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/configs/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ configs_result.json.data | rejectattr('label', 'equalto', 'Windows') | list }}"
+
+    - name: Winode ready
+      ansible.builtin.debug:
+        msg:
+          - "Windows 10 Enterprise LTSC winode is up."
+          - "RDP   : {{ instance_ipv4 }}:3389  (Administrator)"
+          - "WinRM : {{ instance_ipv4 }}:5985  (basic auth - for Ansible)"
+          - "Linode: {{ instance_id }}"
+          - "Next step: activate Windows with your license key."

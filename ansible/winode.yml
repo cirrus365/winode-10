@@ -58,59 +58,8 @@
         fail_msg: "local_iso_path '{{ local_iso_path }}' does not exist."
       when: (local_iso_path | default('')) | length > 0
 
-    - name: Locate an SSH public key on this machine
-      ansible.builtin.stat:
-        path: "{{ item }}"
-        get_checksum: false
-      loop:
-        - "{{ ssh_public_key_path | default('~/.ssh/id_ed25519.pub') }}"
-        - "{{ ssh_public_key_path | default('~/.ssh/id_rsa.pub') }}"
-      register: pubkey_candidates
-
-    - name: Pick the first existing public key
-      ansible.builtin.set_fact:
-        ssh_public_key_file: >-
-          {{ (pubkey_candidates.results
-              | selectattr('stat', 'defined')
-              | selectattr('stat.exists')
-              | map(attribute='item')
-              | list
-              | first) | default('') }}
-
-    - name: Determine SSH auth mode
-      ansible.builtin.set_fact:
-        use_ssh_keys: "{{ (ssh_public_key_file | default('')) | length > 0 }}"
-        ssh_private_key_file: "{{ ((ssh_public_key_file | expanduser) | regex_replace('\\.pub$', '')) if (ssh_public_key_file | default('')) | length > 0 else '' }}"
-
-    - name: Fail early if password-only SSH needs sshpass
-      ansible.builtin.shell: command -v sshpass >/dev/null && echo yes || echo no
-      register: sshpass_check
-      changed_when: false
-      when: not (use_ssh_keys | bool)
-
-    - name: Assert sshpass is available for password SSH
-      ansible.builtin.assert:
-        that:
-          - sshpass_check.stdout == 'yes'
-        fail_msg: >-
-          No SSH key was found for authenticating to the installer Linode
-          (looked for ~/.ssh/id_ed25519.pub and ~/.ssh/id_rsa.pub). Either set
-          ssh_public_key_path in vars.yml (e.g. "~/.ssh/mykey.pub") or install
-          sshpass (brew install hudochenkov/sshpass/sshpass) for password auth.
-      when: not (use_ssh_keys | bool)
-
-    - name: Generate a throwaway Linux root password
-      ansible.builtin.set_fact:
-        root_password: "{{ lookup('ansible.builtin.password', '/dev/null', chars='ascii_letters,digits', length=24) }}"
-      when: root_password | default('') | length == 0
-
-    - name: Build controller-side SSH command prefix
-      ansible.builtin.set_fact:
-        ssh_cmd_prefix: >-
-          {{ ('sshpass -p ' ~ (root_password | quote) ~ ' ') if not (use_ssh_keys | bool) else '' }}ssh
-          {{ ssh_base_opts }}
-          {{ ('-o BatchMode=yes ') if use_ssh_keys | bool else '' }}
-          {{ ('-i ' ~ ssh_private_key_file ~ ' ') if (use_ssh_keys | bool and (ssh_private_key_file | length > 0)) else '' }}
+    - name: Build installer SSH auth facts
+      ansible.builtin.include_tasks: tasks/installer_auth.yml
 
     - name: Refuse to reuse an existing Linode label
       ansible.builtin.uri:
@@ -284,6 +233,9 @@
         return_content: true
         status_code: 200
       register: block_config_create
+      until: block_config_create.status == 200
+      retries: 20
+      delay: 15
 
     - name: Record BLOCK config id
       ansible.builtin.set_fact:
@@ -305,7 +257,7 @@
         status_code: 200
       register: disks_before_delete
 
-    - name: Delete the image disks (root + swap)
+    - name: Delete the image disks (root + swap, one at a time - API allows one disk mutation at a time)
       ansible.builtin.uri:
         url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/disks/{{ item.id }}"
         method: DELETE
@@ -313,6 +265,10 @@
           Authorization: "Bearer {{ linode_api_token }}"
         status_code: [200, 204, 404]
       loop: "{{ disks_before_delete.json.data | default([]) }}"
+      register: disk_delete
+      until: disk_delete.status in [200, 204, 404]
+      retries: 30
+      delay: 20
 
     - name: Wait for the image disks to be gone
       ansible.builtin.uri:
@@ -340,6 +296,9 @@
         return_content: true
         status_code: 200
       register: raw_disk_create
+      until: raw_disk_create.status == 200
+      retries: 20
+      delay: 15
 
     - name: Wait for the raw disk to be ready
       ansible.builtin.uri:
@@ -381,6 +340,9 @@
         return_content: true
         status_code: 200
       register: block_config_update
+      until: block_config_update.status == 200
+      retries: 20
+      delay: 15
 
     - name: Mark stage 2 complete on the volume rootfs
       ansible.builtin.command: >-
@@ -441,6 +403,9 @@
         return_content: true
         status_code: 200
       register: windows_config_create
+      until: windows_config_create.status == 200
+      retries: 20
+      delay: 15
 
     - name: Record Windows config id
       ansible.builtin.set_fact:

@@ -91,10 +91,21 @@ After the run, the second play of the playbook is where your own post-install
 tasks go (hostname, activation, software). Commented examples are inline
 (`win_hostname`, `win_reboot`, disabling autologon via `win_regedit`).
 
-## Re-runs and teardown
+## Re-runs, resume and teardown
 
 - Every run creates a **new** Linode; the playbook aborts early if
   `linode_label` already exists.
+- **If a run fails after stage 1** (after the ISO upload and the first
+  reboot), don't pay for the upload twice - resume the existing instance:
+
+```bash
+ansible-playbook resume.yml
+```
+
+  `resume.yml` finds the Linode by label, verifies the stage-1 marker and the
+  uploaded ISO are present, and continues from disk surgery onward. If the
+  interrupted run died earlier than that, resume.yml tells you to fall back
+  to the full playbook.
 - Remove everything a run created (Linode incl. disks/configs, the optional
   firewall, any detached `temp-<id>` volumes in the region):
 
