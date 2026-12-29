@@ -1,0 +1,60 @@
+---
+# teardown.yml - remove everything a winode.yml run created:
+# the Linode (with its disks/configs), its temp volume and the optional
+# Cloud Firewall. Edit vars.yml first (same file as the deploy playbook).
+#
+#   ansible-playbook teardown.yml
+
+- name: Tear down winode resources
+  hosts: all
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Load user variables
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars.yml"
+
+    - name: Delete the Linode (also removes its disks and boot configs)
+      linode.cloud.instance:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ linode_label }}"
+        state: absent
+
+    - name: Delete the Cloud Firewall
+      linode.cloud.firewall:
+        api_token: "{{ linode_api_token }}"
+        label: "{{ linode_label }}-fw"
+        state: absent
+      when: create_cloud_firewall | default(false) | bool
+
+    - name: Find detached temp volumes from winode runs (temp-<id>)
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes"
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+          X-Filter: '{"region": "{{ region }}"}'
+        return_content: true
+        status_code: 200
+      register: volumes_result
+
+    - name: Select detached winode temp volumes
+      ansible.builtin.set_fact:
+        stale_volumes: >-
+          {{ volumes_result.json.data
+             | selectattr('label', 'match', '^temp-[0-9]+$')
+             | selectattr('linode_id', 'equalto', none)
+             | list }}
+
+    - name: Delete stale temp volumes
+      ansible.builtin.uri:
+        url: "https://api.linode.com/v4/volumes/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "Bearer {{ linode_api_token }}"
+        status_code: [200, 204, 404]
+      loop: "{{ stale_volumes }}"
+      register: stale_volume_delete
+      until: stale_volume_delete.status in [200, 204, 404]
+      retries: 6
+      delay: 10

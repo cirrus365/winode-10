@@ -31,7 +31,7 @@ By default installations are started without a product key and will default to e
 
 # Ansible
 
-Prefer automation?  The [ansible/](ansible/README.md) playbook wraps this whole flow: it publishes install-windows.sh as a private StackScript, creates the Linode with the UDF variables filled in, waits for the unattended install to finish, verifies the box over WinRM, and cleans up the temporary volume/configs.  Set INSTALL_WINDOWS_VERSION=ltsc21 for a Windows 10 Enterprise LTSC 2021 install (bring your own LTSC ISO URL).
+Prefer automation?  The [ansible/](ansible/README.md) playbook fully orchestrates the flow: it creates the Linode and a temporary install volume, uploads install-windows.sh (which runs in a dedicated ansible mode with no API token in the guest) plus your local ISO, drives the boot config / disk surgery via the Linode API, waits for the unattended install to finish, verifies the box over WinRM and cleans up.  Set INSTALL_WINDOWS_VERSION=ltsc21 for a Windows 10 Enterprise LTSC 2021 install (bring your own ISO - a local file works).
 
 # Instance Requirements
 - Windows Server instances will run on a Nanode with 1GB of RAM (512MB is Microsoft minimum), but performance is very poor.

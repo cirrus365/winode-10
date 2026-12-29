@@ -1,0 +1,35 @@
+---
+# Reboot the Linode into a specific boot config and wait until the freshly
+# booted system proves it via a marker probe executed over SSH from the
+# controller. Connection refusals during the reboot simply return rc=255 and
+# keep the until-loop retrying.
+#
+# Expected vars:
+#   reboot_config_id - numeric boot config id to reboot into
+#   marker_test     - ssh command that succeeds only on the NEW boot, e.g.
+#                     "test -f /root/.stage1-done" or "test -b /dev/sdb"
+#   marker_retries  - how many 15s polls to allow (default 60)
+
+- name: Reboot the Linode
+  ansible.builtin.uri:
+    url: "https://api.linode.com/v4/linode/instances/{{ instance_id }}/reboot"
+    method: POST
+    body_format: json
+    body:
+      config_id: "{{ reboot_config_id | int }}"
+    headers:
+      Authorization: "Bearer {{ linode_api_token }}"
+    status_code: 200
+  register: reboot_post
+  until: reboot_post.status == 200
+  retries: 10
+  delay: 15
+
+- name: Wait for the rebooted system to answer the marker probe
+  ansible.builtin.command: >-
+    {{ ssh_cmd_prefix }} root@{{ instance_ipv4 }} {{ marker_test }}
+  register: marker_check
+  until: marker_check.rc == 0
+  retries: "{{ marker_retries | default(60) }}"
+  delay: 15
+  changed_when: false

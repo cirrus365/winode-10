@@ -8,6 +8,13 @@
 # - Deploys ISO as Bootable USB on recovery partition on main raw disk
 # - Deploys autounattend.xml to fully automate installation of Windows and enabling of Remote Desktop
 #
+# Two modes:
+#   1. StackScript mode (default, no arguments): runs unattended at first boot and
+#      self-drives through three rebooting stages using UDF variables.
+#   2. Ansible mode: `install-windows.sh ansible-stage1` / `ansible-stage3`.
+#      The Linode API is driven by Ansible on the controller (volume, boot configs,
+#      disks, reboots, cleanup) - no API token is used inside the guest.
+#
 #<UDF name="TOKEN" Label="Linode API Token" />
 #<UDF name="WINDOWS_PASSWORD" Label="Administrator Password for Windows" example="Password" />
 #<UDF name="INSTALL_WINDOWS_VERSION" Label="Windows Version" oneOf="w11,2k22,ltsc21" default="2k22"/>
@@ -27,7 +34,7 @@ W2K22_ISO_URL='https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&cul
 # STAGE changes dynamically as install progresses
 STAGE=1
 # Persist UDF variables for future stages after reboot
-if [ $STAGE == 1 ]; then
+if [ $STAGE == 1 ] && [ -f /root/StackScript ]; then
   sed -i "s/^#TOKEN=/TOKEN=$TOKEN/" /root/StackScript
   sed -i "s/^#WINDOWS_PASSWORD=/WINDOWS_PASSWORD=\"$(echo $WINDOWS_PASSWORD | sed -e 's/\\/\\\\/g; s/\//\\\//g; s/&/\\\&/g')\"/" /root/StackScript
   sed -i "s/^#INSTALL_WINDOWS_VERSION=/INSTALL_WINDOWS_VERSION=$INSTALL_WINDOWS_VERSION/" /root/StackScript
@@ -36,10 +43,41 @@ if [ $STAGE == 1 ]; then
   sed -i "s/^#W10_ISO_URL=/W10_ISO_URL=\"$(echo $W10_ISO_URL | sed -e 's/\\/\\\\/g; s/\//\\\//g; s/&/\\\&/g')\"/" /root/StackScript
 fi
 
+# Mount the temporary block storage volume, rsync the running rootfs onto it and
+# strip swap from fstab. Shared by the StackScript flow (stage1) and the Ansible
+# flow (ansible-stage1); the volume must already exist and be attached.
+prepare_volume_rootfs() {
+  export LINODE_ID=`dmidecode -t1 | grep Serial | awk '{print $3}'`
+  if ! [ $LINODE_ID -gt 0 ]; then
+    echo "Invalid LinodeID"
+    exit 1
+  fi
+  ROOT_UUID=`lsblk -o UUID,MOUNTPOINT -P |  grep 'MOUNTPOINT="/"' | sed 's/[0-9]*$//' | awk '{print $1}' | sed 's/UUID="//' | sed 's/"//'`
+  while ! [ -e "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" ]
+  do
+    echo "Waiting for block storage volume."
+    sleep 5
+  done
+  echo "Found block storage volume for Linode ID: $LINODE_ID"
+  if ! lsblk -f "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" | grep ext4 > /dev/null; then
+    echo "No filesystem found, creating."
+    mkfs.ext4 -U $ROOT_UUID "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID"
+  fi
+  mkdir -p "/mnt/temp-$LINODE_ID"
+  mount  "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" /mnt/temp-$LINODE_ID
+  echo "rsync started"
+  rsync -aAX / /mnt/temp-$LINODE_ID/ --exclude /sys/ --exclude /proc/ --exclude /dev/ --exclude /tmp/ --exclude /media/ --exclude /mnt/ --exclude /run/
+  mkdir /mnt/temp-$LINODE_ID/sys /mnt/temp-$LINODE_ID/proc /mnt/temp-$LINODE_ID/dev /mnt/temp-$LINODE_ID/tmp /mnt/temp-$LINODE_ID/media /mnt/temp-$LINODE_ID/mnt /mnt/temp-$LINODE_ID/run
+  echo "rsync finished"
+  # Remove swap from fstab
+  grep -v swap /mnt/temp-$LINODE_ID/etc/fstab > fstab.new
+  cp fstab.new /mnt/temp-$LINODE_ID/etc/fstab
+  rm fstab.new
+}
+
 stage1() {
   echo "Stage 1 started"
   export LINODE_ID=`dmidecode -t1 | grep Serial | awk '{print $3}'`
-  ROOT_UUID=`lsblk -o UUID,MOUNTPOINT -P |  grep 'MOUNTPOINT="/"' | sed 's/[0-9]*$//' | awk '{print $1}' | sed 's/UUID="//' | sed 's/"//'`
   if ! [ $LINODE_ID -gt 0 ]; then
     echo "Invalid LinodeID"
     exit
@@ -68,19 +106,8 @@ stage1() {
       https://api.linode.com/v4/volumes | jq -r '.data[0].id')
     echo "Found existing Block Storage Volume ID: $VOLUME_ID"
   fi
-  while ! [ -e "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" ]
-  do
-    echo "Waiting for block storage volume."
-    sleep 5
-  done
-  echo "Found block storage volume for Linode ID: $LINODE_ID"
-  if ! lsblk -f "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" | grep ext4 > /dev/null; then
-    echo "No filesystem found, creating."
-    mkfs.ext4 -U $ROOT_UUID "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID"
-  fi
-  mkdir "/mnt/temp-$LINODE_ID"
-  mount  "/dev/disk/by-id/scsi-0Linode_Volume_temp-$LINODE_ID" /mnt/temp-$LINODE_ID
   echo "Block Storage Volume ID: $VOLUME_ID"
+  prepare_volume_rootfs
 
   BLOCK_CONFIG_ID=`curl -sH "Authorization: Bearer $TOKEN" \
       https://api.linode.com/v4/linode/instances/$LINODE_ID/configs | jq '.data[] | select (.label == "BLOCK") | .id'`
@@ -108,14 +135,6 @@ stage1() {
       https://api.linode.com/v4/linode/instances/$LINODE_ID/configs | jq '.data[] | select (.label == "BLOCK") | .id'`
   echo "BLOCK ConfigID: $BLOCK_CONFIG_ID"
 
-  echo "rsync started"
-  rsync -aAX / /mnt/temp-$LINODE_ID/ --exclude /sys/ --exclude /proc/ --exclude /dev/ --exclude /tmp/ --exclude /media/ --exclude /mnt/ --exclude /run/
-  mkdir /mnt/temp-$LINODE_ID/sys /mnt/temp-$LINODE_ID/proc /mnt/temp-$LINODE_ID/dev /mnt/temp-$LINODE_ID/tmp /mnt/temp-$LINODE_ID/media /mnt/temp-$LINODE_ID/mnt /mnt/temp-$LINODE_ID/run
-  echo "rsync finished"
-  # Remove swap from fstab
-  grep -v swap /mnt/temp-$LINODE_ID/etc/fstab > fstab.new
-  cp fstab.new /mnt/temp-$LINODE_ID/etc/fstab
-  rm fstab.new
   cp $0 /mnt/temp-$LINODE_ID/etc/rc.local
   chmod +x /mnt/temp-$LINODE_ID/etc/rc.local
   sed -i "s/STAGE=1/STAGE=2/" /mnt/temp-$LINODE_ID/etc/rc.local
@@ -735,6 +754,126 @@ INITEOF
 }
 
 
+# --- Ansible orchestration mode -------------------------------------------
+# Invoked as: install-windows.sh ansible-stage1 | ansible-stage3
+# In this mode the Linode API is driven entirely by Ansible on the controller
+# (volume, boot configs, disks, reboots, cleanup). No TOKEN is used here.
+
+# Stage 1: rsync the running rootfs onto the pre-attached volume. Ansible then
+# creates the BLOCK boot config and reboots into it.
+ansible_stage1() {
+  echo "ansible-stage1 started"
+  prepare_volume_rootfs
+  # Marker lets Ansible verify the reboot landed on the volume rootfs.
+  touch "/mnt/temp-$LINODE_ID/root/.stage1-done"
+  echo "ansible-stage1 finished"
+}
+
+# Stage 3: prepare the Windows installation media on the raw disk (/dev/sdb).
+# The ISO is normally pre-uploaded at /root/windows-amd64.iso by Ansible.
+# No reboot here - Ansible creates the "Windows" boot config and reboots.
+ansible_stage3() {
+  echo "ansible-stage3 started"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -yq wimtools genisoimage libwin-hivex-perl ntfs-3g cpio parted
+
+  # v3.2 is required for Windows 11 24H2 driver injection to work --edge gets us this
+  if ! [ -f /snap/bin/distrobuilder ]; then
+    snap install distrobuilder --classic --edge
+  fi
+
+  if ! [ -f woeusb.sh ]; then
+    wget -O woeusb.sh https://github.com/WoeUSB/WoeUSB/releases/download/v5.2.4/woeusb-5.2.4.bash
+    chmod +x woeusb.sh
+  fi
+
+  # Prefer the ISO pre-uploaded by Ansible over downloading one
+  if ! [ -f windows-amd64.iso ] && [ -f /root/windows-amd64.iso ]; then
+    echo "Using pre-uploaded ISO /root/windows-amd64.iso"
+    ln /root/windows-amd64.iso ./windows-amd64.iso 2>/dev/null || cp /root/windows-amd64.iso ./windows-amd64.iso
+  fi
+  if ! [ -f windows-amd64.iso ]; then
+    if [ $INSTALL_WINDOWS_VERSION == "2k22" ]; then
+      wget -q -O windows-amd64.iso $W2K22_ISO_URL
+    fi
+    if [ $INSTALL_WINDOWS_VERSION == "w11" ]; then
+      wget -q -O windows-amd64.iso $W11_ISO_URL
+    fi
+    if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+      if [ "$W10_ISO_URL" == "NOURL" ] || [ -z "$W10_ISO_URL" ]; then
+        echo "Error: W10_ISO_URL is not set and no pre-uploaded ISO found."
+        exit 1
+      fi
+      wget -q -O windows-amd64.iso $W10_ISO_URL
+    fi
+  fi
+  if ! [ -f windows-amd64.iso ]; then
+    echo "Error: No valid ISO found."
+    exit 1
+  fi
+
+  if ! [ -f windows_virtio.iso ]; then
+    # Map INSTALL_WINDOWS_VERSION to distrobuilder's --windows-version values
+    DISTROBUILDER_VERSION=$INSTALL_WINDOWS_VERSION
+    if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+      DISTROBUILDER_VERSION=w10
+    fi
+    distrobuilder repack-windows windows-amd64.iso windows_virtio.iso --windows-version=$DISTROBUILDER_VERSION
+  fi
+  if ! [ -f windows_virtio.iso ]; then
+    echo "Error: No valid VirtIO ISO found."
+    exit 1
+  fi
+
+  # Create manual partition layout to support >4GB files and provide empty installation target
+  # Partition 1: 8GB NTFS (bootable, contains installation media)
+  # Partition 2: Remaining space NTFS (empty, Windows installation target)
+  echo "Creating MBR partition table on /dev/sdb..."
+  parted -s /dev/sdb mklabel msdos
+
+  echo "Creating partition 1 (8GB NTFS for installation media)..."
+  parted -s /dev/sdb mkpart primary ntfs 1MiB 8GiB
+  parted -s /dev/sdb set 1 boot on
+
+  echo "Creating partition 2 (remaining space for Windows installation)..."
+  parted -s /dev/sdb mkpart primary ntfs 8GiB 100%
+
+  # Format both partitions as NTFS
+  echo "Formatting partitions as NTFS..."
+  mkfs.ntfs -f -Q /dev/sdb1  # Quick format for installation media
+  mkfs.ntfs -f -Q /dev/sdb2  # Quick format for Windows installation target
+
+  # Wait for partition table to update
+  sleep 2
+  partprobe /dev/sdb
+  sleep 2
+
+  # Use WoeUSB in partition mode to copy installation media to partition 1 only
+  # This leaves partition 2 empty for Windows installation
+  echo "Copying Windows installation media to /dev/sdb1 with WoeUSB..."
+  ./woeusb.sh --partition windows_virtio.iso /dev/sdb1
+
+  # Copy autounattend.xml to the installation media partition
+  echo "Copying autounattend.xml to installation media..."
+  mount /dev/sdb1 /mnt
+
+  # The install.wim edition name varies between LTSC evaluation and volume-license
+  # media. Autodetect it and patch the unattend so setup picks the right image.
+  if [ $INSTALL_WINDOWS_VERSION == "ltsc21" ]; then
+    WIM_NAME=$(wimlib-imagex info /mnt/sources/install.wim 2>/dev/null | grep -m1 '^Name[:=]' | sed 's/^Name[:=][[:space:]]*//')
+    if [ -n "$WIM_NAME" ]; then
+      echo "Detected install.wim edition: $WIM_NAME"
+      sed -i "s|Windows 10 Enterprise LTSC 2021|$WIM_NAME|" /root/autounattend.xml
+    fi
+  fi
+
+  cp /root/autounattend.xml /mnt/
+  umount /mnt
+  echo "ansible-stage3 finished"
+}
+
+
 createunattend() {
   # XML-escape the password so special characters do not break the answer file
   XML_PASSWORD=$(printf '%s' "$WINDOWS_PASSWORD" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
@@ -1167,6 +1306,17 @@ cat > /root/autounattend.xml<<EOF
 EOF
   fi
 }
+
+if [ "${1:-}" == "ansible-stage1" ]; then
+  ansible_stage1
+  exit 0
+fi
+
+if [ "${1:-}" == "ansible-stage3" ]; then
+  createunattend
+  ansible_stage3
+  exit 0
+fi
 
 if [ $INSTALL_WINDOWS_VERSION == "2k22" ]; then
   echo "Installing Windows Server"
