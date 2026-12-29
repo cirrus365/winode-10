@@ -56,7 +56,7 @@ localhost ansible_connection=local
 |---|---|---|
 | `linode_api_token` | - | Linode API v4 token with write access to **Linodes** and **Volumes** (and **Firewalls** if enabled). |
 | `windows_password` | - | Windows Administrator password, 12+ chars, mixed classes (Windows enforces complexity). Also used as the WinRM password. |
-| `local_iso_path` | - | Path to a **Windows 10 Enterprise LTSC 2021 x64 ISO on this machine** (~4.6 GB). Evaluation media comes from the Microsoft Evaluation Center; VLSC media works too. Uploaded to the Linode once per deploy. |
+| `local_iso_path` | - | Path to a **Windows 10 Enterprise LTSC x64 ISO on this machine** (~3.6-4.6 GB; LTSC 2019 or 2021 both work - the installer auto-detects the edition name). Evaluation media comes from the Microsoft Evaluation Center; VLSC media works too. Uploaded to the Linode once per deploy. |
 | `windows_iso_url` | `""` | Fallback: if `local_iso_path` is empty, the installer downloads the ISO from this URL instead. |
 | `install_windows_version` | `ltsc21` | Edition selector passed to the script. `2k22` / `w11` also work if you feed them a URL. |
 | `autologin` | `true` | Auto-logon as Administrator after install. |
@@ -135,9 +135,10 @@ ansible-playbook teardown.yml
 
 ## Licensing
 
-The evaluation ISO is a 90-day trial. Licensed installs require your own
-key/media per Microsoft's terms - see the root README. Windows 10 Enterprise
-LTSC 2021 mainstream support ends January 12, 2027.
+Windows 10 Enterprise LTSC 2019 is in extended support until January 9, 2029;
+LTSC 2021 mainstream support ends January 12, 2027. Volume-license media
+installs unactivated until you apply a key (the playbook leaves the product
+key empty); evaluation media is a 90-day trial. See the root README.
 
 ## Relation to the StackScript flow
 
