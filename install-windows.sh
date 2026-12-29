@@ -75,6 +75,27 @@ prepare_volume_rootfs() {
   rm fstab.new
 }
 
+# Install distrobuilder via snap. On a freshly booted system snapd may not
+# have finished seeding yet, which surfaces as "snap not found" - wait for
+# seeding and retry the install a few times before giving up.
+install_distrobuilder() {
+  # v3.2 is required for Windows 11 24H2 driver injection to work --edge gets us this
+  if [ -f /snap/bin/distrobuilder ]; then
+    return 0
+  fi
+  snap wait system seed.loaded 2>/dev/null || true
+  tries=0
+  until snap install distrobuilder --classic --edge; do
+    tries=$((tries + 1))
+    if [ $tries -ge 18 ]; then
+      echo "Error: snap install distrobuilder failed after 18 attempts"
+      exit 1
+    fi
+    echo "snap install failed (attempt $tries) - retrying in 10s"
+    sleep 10
+  done
+}
+
 stage1() {
   echo "Stage 1 started"
   export LINODE_ID=`dmidecode -t1 | grep Serial | awk '{print $3}'`
@@ -348,9 +369,7 @@ stage3() {
   echo "Volume ID: $VOLUME_ID"
 
   # v3.2 is required for Windows 11 24H2 driver injection to work --edge gets us this
-  if ! [ -f /snap/bin/distrobuilder ]; then
-    snap install distrobuilder --classic --edge
-  fi
+  install_distrobuilder
 
   if ! [ -f woeusb.sh ]; then
     wget -O woeusb.sh https://github.com/WoeUSB/WoeUSB/releases/download/v5.2.4/woeusb-5.2.4.bash
@@ -778,10 +797,7 @@ ansible_stage3() {
   apt-get update -qq
   apt-get install -yq wimtools genisoimage libwin-hivex-perl ntfs-3g cpio parted
 
-  # v3.2 is required for Windows 11 24H2 driver injection to work --edge gets us this
-  if ! [ -f /snap/bin/distrobuilder ]; then
-    snap install distrobuilder --classic --edge
-  fi
+  install_distrobuilder
 
   if ! [ -f woeusb.sh ]; then
     wget -O woeusb.sh https://github.com/WoeUSB/WoeUSB/releases/download/v5.2.4/woeusb-5.2.4.bash
