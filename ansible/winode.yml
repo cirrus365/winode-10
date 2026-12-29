@@ -21,7 +21,7 @@
 # requirements.yml. See README.md in this directory.
 
 - name: Provision winode (Windows 10 Enterprise LTSC on Linode)
-  hosts: all
+  hosts: localhost
   connection: local
   gather_facts: false
 
@@ -216,13 +216,15 @@
         src: "{{ playbook_dir }}/../install-windows.sh"
         dest: /root/install-windows.sh
         mode: "0755"
+      delegate_to: winode-installer
 
-    - name: Upload the local LTSC ISO (~4.6GB - this is the slow step)
+    - name: Upload the local LTSC ISO (~3.6GB - this is the slow step)
       ansible.builtin.copy:
         src: "{{ local_iso_path }}"
         dest: /root/windows-amd64.iso
         mode: "0600"
       when: (local_iso_path | default('')) | length > 0
+      delegate_to: winode-installer
 
     - name: Stage 1 - rsync rootfs onto the temp volume
       ansible.builtin.command: bash /root/install-windows.sh ansible-stage1
@@ -234,6 +236,7 @@
       async: 1800
       poll: 0
       register: stage1_job
+      delegate_to: winode-installer
 
     - name: Wait for stage 1 to finish
       ansible.builtin.async_status:
@@ -242,6 +245,7 @@
       until: stage1_result.finished
       retries: 120
       delay: 15
+      delegate_to: winode-installer
 
     - name: Fetch boot configs
       ansible.builtin.uri:
@@ -404,6 +408,7 @@
       async: 5400
       poll: 0
       register: stage3_job
+      delegate_to: winode-installer
 
     - name: Wait for stage 3 to finish
       ansible.builtin.async_status:
@@ -412,6 +417,7 @@
       until: stage3_result.finished
       retries: 400
       delay: 15
+      delegate_to: winode-installer
 
     - name: Derive the Windows boot config (direct-disk, sda=raw)
       ansible.builtin.set_fact:
@@ -530,7 +536,7 @@
     #     type: string
 
 - name: Post-install cleanup
-  hosts: all
+  hosts: localhost
   connection: local
   gather_facts: false
 
