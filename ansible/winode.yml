@@ -179,7 +179,6 @@
         region: "{{ region }}"
         size: "{{ temp_volume_gb | default(30) }}"
         linode_id: "{{ instance_id }}"
-        wait: true
         state: present
       register: volume_result
 
