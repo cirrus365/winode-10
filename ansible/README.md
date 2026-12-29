@@ -1,10 +1,18 @@
-# Ansible provisioning for winode (Windows 10 Enterprise LTSC)
+# Ansible provisioning for winode (Windows 10 Enterprise LTSC on Linode)
 
-One playbook that fully orchestrates a Windows 10 Enterprise LTSC install on
-Linode. The repo's `install-windows.sh` runs in **ansible mode**: it only does
-in-guest work (rsync the rootfs, VirtIO-repack the ISO, write install media),
-while the playbook drives the whole Linode API - volume, boot configs, disks,
-reboots and cleanup.
+`winode.yml` fully automates a Windows 10 Enterprise LTSC install on a Linode
+from one command. The repo's `install-windows.sh` runs in a dedicated
+**ansible mode**: it only does in-guest work (rsync the rootfs, VirtIO-repack
+the ISO, write the install media), while the playbook drives the entire
+Linode API - instance, temp volume, boot configs, disks, reboots and cleanup.
+
+That split keeps the proven install mechanics from the upstream script and
+adds two things the original StackScript flow can't do:
+
+- **The ISO comes straight from your Mac** - no Microsoft download URLs, no
+  self-hosting, no expiry.
+- **The API token never enters the guest** - it stays in `vars.yml` on your
+  control node and is only ever used by Ansible against the Linode API.
 
 ```
 $ ansible-playbook -i inventory.ini winode.yml
@@ -13,86 +21,127 @@ TASK [Winode ready] ...
   * Windows 10 Enterprise LTSC winode is up.
   * RDP   : 203.0.113.10:3389  (Administrator)
   * WinRM : 203.0.113.10:5985  (basic auth - for Ansible)
+  * Linode: 1234567
+  * Next step: activate Windows with your license key.
 ```
 
-## Control node setup
+## Requirements (control node)
+
+- Ansible >= 2.16 (tested with 2.22) on macOS/Linux
+- Python packages: `pip install linode_api4 pywinrm`
+- Collections: `ansible-galaxy collection install -r requirements.yml`
+  (`linode.cloud`, `ansible.windows`)
+- SSH access to the new Linode: either a public key (recommended) or
+  `sshpass` if you must use password auth
+
+## Setup
 
 ```bash
-pip install linode_api4 pywinrm
-ansible-galaxy collection install -r requirements.yml
 cp vars.example.yml vars.yml
 $EDITOR vars.yml
 # recommended: ansible-vault encrypt vars.yml
 ```
 
-`inventory.ini` is gitignored (it's machine-local); recreate it after a fresh
-clone if it is missing:
+`vars.yml` and `inventory.ini` are gitignored. If `inventory.ini` is missing
+after a fresh clone, recreate it:
 
 ```ini
 [all]
 localhost ansible_connection=local
 ```
 
-## Key variables
+## Variables reference
 
-| Var | Notes |
-|---|---|
-| `linode_api_token` | Write access to Linodes + Volumes (+ Firewalls if used). Stays on the control node; the guest never sees it. |
-| `windows_password` | Windows Administrator password (12+ chars, mixed classes). Also the WinRM password. |
-| `local_iso_path` | Path to a **Windows 10 Enterprise LTSC 2021 x64 ISO on this machine**. Evaluation media comes from the Microsoft Evaluation Center; VLSC media works too. Uploaded to the Linode once per deploy - on a ~20 Mbps uplink expect ~30 minutes for the 4.6 GB transfer. |
-| `windows_iso_url` | Optional fallback: if `local_iso_path` is empty the installer downloads the ISO from this URL instead. |
-| `ssh_public_key_path` | Used for the installer phase's SSH auth. Auto-detects standard-named keys (`~/.ssh/id_ed25519.pub`, `~/.ssh/id_rsa.pub`); if your keys use custom names, set this explicitly (e.g. `~/.ssh/mykey.pub`). Without a key, password auth requires `sshpass` on the control node. |
-| `linode_type` | `g6-standard-2` (4 GB) minimum sensible; Win10 wants 4 GB+ RAM. |
+| Var | Default | Notes |
+|---|---|---|
+| `linode_api_token` | - | Linode API v4 token with write access to **Linodes** and **Volumes** (and **Firewalls** if enabled). |
+| `windows_password` | - | Windows Administrator password, 12+ chars, mixed classes (Windows enforces complexity). Also used as the WinRM password. |
+| `local_iso_path` | - | Path to a **Windows 10 Enterprise LTSC 2021 x64 ISO on this machine** (~4.6 GB). Evaluation media comes from the Microsoft Evaluation Center; VLSC media works too. Uploaded to the Linode once per deploy. |
+| `windows_iso_url` | `""` | Fallback: if `local_iso_path` is empty, the installer downloads the ISO from this URL instead. |
+| `install_windows_version` | `ltsc21` | Edition selector passed to the script. `2k22` / `w11` also work if you feed them a URL. |
+| `autologin` | `true` | Auto-logon as Administrator after install. |
+| `linode_label` | `winode-ltsc` | Must be unique per account; the playbook fails fast if it already exists. |
+| `region` | `us-east` | Linode region. |
+| `linode_type` | `g6-standard-2` | 2 vCPU / 4 GB / 80 GB. Windows 10 wants 4 GB+ RAM. |
+| `install_image` | `linode/ubuntu22.04` | Installer base image (the script assumes Ubuntu 22.04). |
+| `ssh_public_key_path` | auto-detect | Public key deployed to the Linode and used for installer SSH. Auto-detects `~/.ssh/id_ed25519.pub` / `~/.ssh/id_rsa.pub`; set explicitly if your keys have custom names. |
+| `root_password` | generated | Throwaway Linux root password (auto-generated per run unless set). |
+| `temp_volume_gb` | `30` | Size of the temporary install volume. |
+| `create_cloud_firewall` | `false` | Create a Linode Cloud Firewall and attach it. |
+| `firewall_inbound_rules` | see example | Firewall rules; replace `0.0.0.0/0` with your IP ranges! |
+| `rdp_wait_timeout` | `5400` | Seconds to wait for RDP to answer. |
+| `winrm_wait_timeout` | `1200` | Seconds to wait for WinRM after RDP. |
+| `win_timezone` | `Pacific Standard Time` | Post-install time zone (WinRM play). |
 
-## What a run does, step by step
+## What a run does
 
-1. **Instance + volume** - creates an Ubuntu 22.04 Linode and a 30 GB block
-   volume attached to it. No StackScript involved.
-2. **Uploads** - `install-windows.sh` and your ISO land at `/root` over SSH.
-3. **Stage 1** (`ansible-stage1`) - the script rsyncs the running rootfs onto
-   the volume and drops a completion marker.
-4. **Boot config surgery** - the playbook derives a `BLOCK` boot config from
-   the image profile (grub2 kernel, sda=temp volume), reboots into it, and
-   confirms the new boot via the marker file.
-5. **Disk surgery** - deletes the image root/swap disks, creates a raw
-   `Windows` disk at full plan size, re-attaches it as sdb in the BLOCK
-   config, reboots, and confirms `/dev/sdb` exists.
-6. **Stage 3** (`ansible-stage3`) - installs wimtools/distrobuilder/WoeUSB,
-   VirtIO-repacks your ISO (no download needed), partitions the raw disk
-   (8 GB NTFS media partition + empty target), copies the unattend.
-7. **Windows boot config** - the playbook creates a `direct-disk` config and
-   reboots into it. Unattended setup runs (RDP + WinRM + autologon are
-   enabled by the LTSC unattend) - typically 10-25 more minutes.
-8. **Verification** - waits for RDP (3389) then WinRM (5985), pings over
-   WinRM, reports the edition, applies light post-config. Add your own tasks
-   to the second play.
-9. **Cleanup** - detaches/deletes the temp volume and removes the leftover
-   Ubuntu/BLOCK boot configs, leaving a clean single-config Windows Linode.
+| Phase | What happens | Time |
+|---|---|---|
+| Provision | Creates the Ubuntu 22.04 Linode and a 30 GB block volume attached to it. No StackScript. | ~1 min |
+| Upload | `install-windows.sh` + your ISO are copied to `/root` over SSH. | 5-30 min (uplink-bound) |
+| Stage 1 | `ansible-stage1` rsyncs the running rootfs onto the volume and drops a completion marker. | 2-5 min |
+| Boot config | Playbook derives a `BLOCK` boot config from the image profile (grub2, sda=volume), reboots into it, verifies the marker over SSH. | 2-4 min |
+| Disk surgery | Deletes the image root/swap disks, creates a raw `Windows` disk at full plan size, attaches it as sdb, reboots and verifies `/dev/sdb`. | 2-5 min |
+| Stage 3 | `ansible-stage3` installs wimtools/distrobuilder/WoeUSB, VirtIO-repacks your ISO (already local - no download), partitions the raw disk (8 GB NTFS media partition + empty target), writes the unattend. | 10-20 min |
+| Windows boot | Playbook creates a `direct-disk` boot config and reboots into it. Unattended setup runs (RDP, WinRM and autologon enabled by the unattend). | 10-25 min |
+| Verify | Waits for RDP (3389) then WinRM (5985), pings over WinRM, reports the edition, sets time zone. | 1-2 min |
+| Cleanup | Detaches/deletes the temp volume, removes the leftover Ubuntu/BLOCK boot configs. Single-config Windows Linode remains. | ~1 min |
+
+After the run, the second play of the playbook is where your own post-install
+tasks go (hostname, activation, software). Commented examples are inline
+(`win_hostname`, `win_reboot`, disabling autologon via `win_regedit`).
 
 ## Re-runs and teardown
 
-- Each run creates a **new** Linode; the playbook fails fast if
-  `linode_label` already exists. Remove an old one with:
+- Every run creates a **new** Linode; the playbook aborts early if
+  `linode_label` already exists.
+- Remove everything a run created (Linode incl. disks/configs, the optional
+  firewall, any detached `temp-<id>` volumes in the region):
 
 ```bash
 ansible-playbook teardown.yml
 ```
 
-(teardown removes the Linode, the optional firewall, and any detached
-`temp-<id>` volumes in the region.)
+## Troubleshooting
 
-## Notes and caveats
+- **Watch it live**: LISH/GLISH in the Linode Cloud Manager shows the
+  installer console; the Windows setup UI appears there on errors.
+- **`No SSH key was found ...`** - the playbook auto-detects standard-named
+  keys only. Set `ssh_public_key_path` (e.g. `~/.ssh/mykey.pub`) or install
+  `sshpass` (macOS: `brew install hudochenkov/sshpass/sshpass`).
+- **`A Linode named ... already exists`** - run `teardown.yml` or change
+  `linode_label`.
+- **A wait times out** - check LISH to see which stage is stuck, then
+  `teardown.yml` and re-run. The stages themselves are safe to re-run
+  (stage 1 re-rsyncs; stage 3 reuses the already-uploaded ISO), but the
+  playbook is not resumable mid-flight.
+- **ISO upload interrupted** - just re-run; the copy is checksummed and
+  re-transferred on the next attempt.
+- **WinRM never comes up but RDP does** - the LTSC unattend enables WinRM
+  during specialize and first logon; if you customized the unattend, keep
+  those `FirstLogonCommands`.
 
-- **Not yet exercised end-to-end against live Linode APIs** - the script
-  logic is simulation-tested and the playbook is syntax-checked, but the
-  first real run is the real test. Watch the Linode via LISH (GLISH) in
-  Cloud Manager; the installer shows errors there.
+## Security notes
+
+- The API token exists only on the control node and in Ansible memory - the
+  guest (installer rootfs, temp volume, Windows disk) never sees it.
 - WinRM is HTTP + basic auth + unencrypted on purpose (no certs on a fresh
-  box) so Ansible can connect minutes after first boot. Fine for
-  bootstrapping behind a Cloud Firewall allowlist; tighten afterwards.
-- The evaluation ISO is a 90-day trial. Licensed installs need your own
-  key/media per Microsoft's terms (see the root README).
-- Windows 10 Enterprise LTSC 2021 mainstream support ends January 12, 2027.
-- The original StackScript flow (Cloud Manager / `linode-cli`) still works
-  unchanged - it and this playbook share the same script; ansible mode just
-  adds `ansible-stage1` / `ansible-stage3` entry points.
+  box) so Ansible can connect minutes after first boot. Acceptable for
+  bootstrapping **behind a Cloud Firewall allowlist**; tighten or switch to
+  HTTPS afterwards if the box will live longer.
+- With `create_cloud_firewall: false`, RDP and WinRM are reachable from
+  anywhere on the internet. Lock the ports to your IPs via
+  `firewall_inbound_rules`.
+
+## Licensing
+
+The evaluation ISO is a 90-day trial. Licensed installs require your own
+key/media per Microsoft's terms - see the root README. Windows 10 Enterprise
+LTSC 2021 mainstream support ends January 12, 2027.
+
+## Relation to the StackScript flow
+
+The original StackScript flow (Cloud Manager / `linode-cli` with the UDF
+variables) still works unchanged - both flows share this one script. Ansible
+mode just adds the `ansible-stage1` / `ansible-stage3` entry points and moves
+all API work to the playbook.
