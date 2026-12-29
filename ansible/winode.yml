@@ -22,7 +22,6 @@
 
 - name: Provision winode (Windows 10 Enterprise LTSC on Linode)
   hosts: localhost
-  connection: local
   gather_facts: false
 
   vars:
@@ -537,7 +536,6 @@
 
 - name: Post-install cleanup
   hosts: localhost
-  connection: local
   gather_facts: false
 
   tasks:
