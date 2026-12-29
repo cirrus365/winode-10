@@ -1,0 +1,8 @@
+# Ansible local files
+ansible/inventory.ini
+
+# Secrets - never commit the real vars file
+ansible/vars.yml
+
+# Ansible runtime artifacts
+*.retry
