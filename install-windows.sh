@@ -1180,6 +1180,16 @@ cat > /root/autounattend.xml<<EOF
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>2</Order>
+                    <Description>Enable WinRM Basic auth</Description>
+                    <CommandLine>cmd /c winrm set winrm/config/service @{Basic=&quot;true&quot;}</CommandLine>
+                </SynchronousCommand>
+                <SynchronousCommand wcm:action="add">
+                    <Order>3</Order>
+                    <Description>Allow unencrypted WinRM (bootstrap only)</Description>
+                    <CommandLine>cmd /c winrm set winrm/config/service @{AllowUnencrypted=&quot;true&quot;}</CommandLine>
+                </SynchronousCommand>
+                <SynchronousCommand wcm:action="add">
+                    <Order>4</Order>
                     <Description>Open WinRM firewall port</Description>
                     <CommandLine>cmd /c netsh advfirewall firewall add rule name=&quot;WinRM-HTTP-In-TCP&quot; dir=in action=allow protocol=TCP localport=5985</CommandLine>
                 </SynchronousCommand>

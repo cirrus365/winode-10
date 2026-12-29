@@ -346,7 +346,6 @@
     - name: Add winode to the in-memory inventory for WinRM
       ansible.builtin.add_host:
         name: winode
-        groups: winode
         ansible_host: "{{ instance_ipv4 }}"
         ansible_user: Administrator
         ansible_password: "{{ windows_password }}"
@@ -362,6 +361,10 @@
   tasks:
     - name: WinRM connectivity check
       ansible.windows.win_ping:
+      register: ping_result
+      until: ping_result.ping is defined
+      retries: 12
+      delay: 10
 
     - name: Report installed edition
       ansible.windows.win_shell: >-
