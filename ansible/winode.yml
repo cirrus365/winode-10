@@ -278,7 +278,7 @@
         return_content: true
         status_code: 200
       register: disks_poll
-      until: disks_poll.json.data | length == 0
+      until: (disks_poll.json.get('data', [])) | length == 0
       retries: 60
       delay: 10
 
@@ -308,7 +308,7 @@
         return_content: true
         status_code: 200
       register: raw_disk_poll
-      until: raw_disk_poll.json.status == 'ready'
+      until: (raw_disk_poll.json.get('status', 'creating')) == 'ready'
       retries: 60
       delay: 10
 
